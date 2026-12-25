@@ -19,13 +19,19 @@ package opennebula
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	cloudprovider "k8s.io/cloud-provider"
+	nodehelpers "k8s.io/cloud-provider/node/helpers"
 
 	goca "github.com/OpenNebula/one/src/oca/go/src/goca"
 	goca_vm "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 )
+
+var contextIPRegexp = regexp.MustCompile(`^ETH(\d+)_IP$`)
 
 type InstancesV2 struct {
 	Disabled bool
@@ -91,20 +97,24 @@ func (i2 *InstancesV2) InstanceMetadata(ctx context.Context, node *corev1.Node) 
 		return nil, fmt.Errorf("instance not found")
 	}
 
-	address4, err := vm.Template.GetStrFromVec("CONTEXT", "ETH0_IP")
+	addresses, err := contextIPs(vm)
 	if err != nil {
 		return nil, err
 	}
 
-	nodeAddresses := []corev1.NodeAddress{
-		corev1.NodeAddress{
-			Type:    corev1.NodeInternalIP,
-			Address: address4,
-		},
-		corev1.NodeAddress{
-			Type:    corev1.NodeExternalIP,
-			Address: address4,
-		},
+	// The API server rejects duplicate node addresses, AddToNodeAddresses skips them.
+	nodeAddresses := []corev1.NodeAddress{}
+	for _, address4 := range addresses {
+		nodehelpers.AddToNodeAddresses(&nodeAddresses,
+			corev1.NodeAddress{
+				Type:    corev1.NodeInternalIP,
+				Address: address4,
+			},
+			corev1.NodeAddress{
+				Type:    corev1.NodeExternalIP,
+				Address: address4,
+			},
+		)
 	}
 
 	return &cloudprovider.InstanceMetadata{
@@ -114,6 +124,49 @@ func (i2 *InstancesV2) InstanceMetadata(ctx context.Context, node *corev1.Node) 
 		Zone:          "",
 		Region:        "",
 	}, nil
+}
+
+// contextIPs returns the IPv4 address of every NIC in the VM context (ETH0_IP,
+// ETH1_IP, ...), ordered by NIC number. OpenNebula leaves ETHx_IP empty for a NIC
+// without IPv4, so the result can be empty.
+func contextIPs(vm *goca_vm.VM) ([]string, error) {
+	contextVec, err := vm.Template.GetVector("CONTEXT")
+	if err != nil {
+		return nil, err
+	}
+
+	found := false
+	byNIC := map[int]string{}
+	for _, pair := range contextVec.Pairs {
+		match := contextIPRegexp.FindStringSubmatch(pair.Key())
+		if match == nil {
+			continue
+		}
+		found = true
+		if pair.Value == "" {
+			continue
+		}
+		nic, err := strconv.Atoi(match[1])
+		if err != nil {
+			return nil, err
+		}
+		byNIC[nic] = pair.Value
+	}
+	if !found {
+		return nil, fmt.Errorf("no ETHx_IP found in the context of VM %d", vm.ID)
+	}
+
+	nics := make([]int, 0, len(byNIC))
+	for nic := range byNIC {
+		nics = append(nics, nic)
+	}
+	slices.Sort(nics)
+
+	ips := make([]string, 0, len(nics))
+	for _, nic := range nics {
+		ips = append(ips, byNIC[nic])
+	}
+	return ips, nil
 }
 
 func (i2 *InstancesV2) byUUID(ctx context.Context, vmUUID string) (*goca_vm.VM, error) {
